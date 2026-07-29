@@ -1,142 +1,448 @@
-import math
-from pathlib import Path
-from fastapi import FastAPI
-from fastapi.responses import HTMLResponse
-from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
-
-app = FastAPI(title="Moteur d'Expertise Géotechnique Avancé")
-
-BASE_DIR = Path(_file_).resolve().parent
-app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
-
-class ParametresProjet(BaseModel):
-    cohesion_c: float
-    friction_phi: float
-    poids_volumique_gamma: float
-    hauteur_h: float
-    inclinaison_beta: float
-    surcharge_q: float = 0.0
-    localisation: str = ""
-    nappe_phreatique_h: float = 0.0  # Hauteur d'eau dans le talus (hydrologie)
-    precipitations_mm: float = 0.0
-
-@app.get("/", response_class=HTMLResponse)
-def home():
-    html_path = BASE_DIR / "static" / "index.html"
-    return HTMLResponse(content=html_path.read_text(encoding="utf-8"), status_code=200)
-
-@app.post("/analyser")
-def analyser_complet(donnees: ParametresProjet):
-    beta_rad = math.radians(donnees.inclinaison_beta)
-    phi_rad = math.radians(donnees.friction_phi)
-    
-    cos_b = math.cos(beta_rad)
-    sin_b = math.sin(beta_rad)
-    if cos_b <= 0:
-        cos_b = 0.001
-
-    # 1. MÉTHODE ANALYTIQUE & BUREAUTIQUE (Mohr-Coulomb / Pente Infinie avec surcharge q)
-    poids_terme = donnees.poids_volumique_gamma * donnees.hauteur_h
-    sigma_totale = (poids_terme * (cos_b*2)) + (donnees.surcharge_q * (cos_b*2))
-    
-    # 2. MÉTHODE HYDROLOGIQUE (Pression interstitielle u due à la nappe et aux précipitations)
-    # Pression d'eau simplifiée h_w * gamma_w * cos²(beta)
-    gamma_eau = 9.81
-    u_pression = max(0.0, donnees.nappe_phreatique_h * gamma_eau * (cos_b**2)) + (donnees.precipitations_mm * 0.005)
-    sigma_effective = max(0.0, sigma_totale - u_pression)
-    
-    coulomb_resistance = donnees.cohesion_c + (sigma_effective * math.tan(phi_rad))
-    cisaillement_mobilise = (poids_terme + donnees.surcharge_q) * sin_b * cos_b
-    
-    if cisaillement_mobilise <= 0:
-        fs_analytique = 3.0
-    else:
-        fs_analytique = coulomb_resistance / cisaillement_mobilise
-        
-    fs_analytique = round(max(0.0, min(fs_analytique, 3.0)), 2)
-
-    # 3. MÉTHODE PROBABILISTE (Simulation d'incertitude / Indice de fiabilité simplifié)
-    # Variation type de ±10% sur c et phi pour estimer la probabilité de rupture (Pf)
-    # Évaluation empirique du coefficient de variation
-    ecart_type_fs = 0.15 * fs_analytique
-    # Indice de fiabilité bêta_rel = (Fs - 1.0) / ecart_type_fs
-    if ecart_type_fs > 0:
-        indice_fiabilite = (fs_analytique - 1.0) / 0.15
-        # Probabilité de rupture approximative en %
-        if fs_analytique >= 1.5:
-            prob_rupture = "< 0.1 % (Très faible)"
-        elif fs_analytique >= 1.0:
-            prob_rupture = f"{round(max(0.5, 50 * math.erfc(indice_fiabilite / math.sqrt(2))), 1)} %"
-        else:
-            prob_rupture = "> 85 % (Rupture hautement probable)"
-    else:
-        prob_rupture = "N/A"
-
-    # 4. GÉNÉRATION DE SOLUTIONS GÉOTECHNIQUES & ANALYSE DES RISQUES
-    risques = []
-    solutions = []
-
-    if fs_analytique < 1.0:
-        risques.append("Risque critique : Glissement translationnel ou circulaire immédiat sous charge et gravité.")
-        risques.append("Risque d'affaissement de la crête sous l'effet de la surcharge q.")
-        solutions.append({
-            "titre": "Mur de soutènement en béton armé ou gabions",
-            "description": "Mise en place d'un ouvrage rigide enpied de talus pour contrer la poussée des terres et reprendre le moment de basculement."
-        })
-        solutions.append({
-            "titre": "Ancrages actifs / Clouage des sols (Soil Nailing)",
-            "description": "Forage et insertion de barres d'armature scellées dans le massif rocheux ou meuble pour augmenter la résistance au cisaillement globale."
-        })
-    elif fs_analytique < 1.3:
-        risques.append("Risque modéré : Érosion régressive de surface et fluage à long terme sous cycles climatiques.")
-        risques.append("Sensibilité accrue en cas de saturation de la nappe phréatique.")
-        solutions.append({
-            "titre": "Matelas géosynthétique / Géocellules de renforcement",
-            "description": "Installation de structures alvéolaires remplies de granulats sur la pente pour confiner le sol superficiel et répartir la charge q."
-        })
-        solutions.append({
-            "titre": "Système de drainage subhorizontal (Évacuation des eaux)",
-            "description": "Pose de drains profonds pour abaisser la nappe phréatique et annuler les pressions interstitielles u."
-        })
-    else:
-        risques.append("Stabilité globale satisfaisante dans les conditions actuelles.")
-        risques.append("Surveiller l'impact d'éventuels séismes ou surcharges non déclarées.")
-        solutions.append({
-            "titre": "Végétalisation et géotextile anti-érosion",
-            "description": "Protection de surface par enherbement enraciné et géomat pour prévenir l'érosion pluviale superficielle."
-        })
-
-    lieu = donnees.localisation.strip() if donnees.localisation.strip() else "Site Standard (Référentiel ERA5)"
-
-    return {
-        "verdict": "Instabilité Critique" if fs_analytique < 1.0 else ("Zone de Vigilance" if fs_analytique < 1.3 else "Stabilité Conforme"),
-        "badge_color": "danger" if fs_analytique < 1.0 else ("warning" if fs_analytique < 1.3 else "success"),
-        "fs": fs_analytique,
-        "localisation": lieu,
-        "metriques": {
-            "cohesion_effective": f"{donnees.cohesion_c} kPa",
-            "friction_effective": f"{donnees.friction_phi}°",
-            "probabilite_rupture": prob_rupture,
-            "pression_interstitielle": f"{round(u_pression, 2)} kPa"
-        },
-        "tableau_synthese": [
-            {"methode": "Analytique / Empirique", "parametre": "Résistance Mohr-Coulomb", "valeur": f"c'={donnees.cohesion_c} kPa, φ'={donnees.friction_phi}°", "statut": "Validé"},
-            {"methode": "Bureautique (Équilibre)", "parametre": "Poids volumique & Surcharge", "valeur": f"γ={donnees.poids_volumique_gamma} kN/m³, q={donnees.surcharge_q} kPa", "statut": "Intégré"},
-            {"methode": "Hydrologique", "parametre": "Pression interstitielle (u)", "valeur": f"Nappe h={donnees.nappe_phreatique_h}m (u={round(u_pression, 2)} kPa)", "statut": "Calculé"},
-            {"methode": "Probabiliste (Monte Carlo)", "parametre": "Indice de Fiabilité / Risque", "valeur": f"Probabilité de rupture : {prob_rupture}", "statut": "Évalué"}
-        ],
-        "tableau_contraintes": [
-            {"sigma": round(sigma_totale, 2), "u": round(u_pression, 2), "sigma_prime": round(sigma_effective, 2), "tau": round(cisaillement_mobilise, 2), "tau_f": round(coulomb_resistance, 2), "fs": fs_analytique}
-        ],
-        "expert_risques_solutions": {
-            "risques": risques,
-            "solutions": solutions
-        },
-        "climatique": {
-            "source": "Modélisation climatique couplée ERA5",
-            "nappe_phreatique": f"{donnees.nappe_phreatique_h} mètres",
-            "precipitations": f"{donnees.precipitations_mm} mm",
-            "impact_humidite": "Fort couplage hydromécanique pris en compte"
-        }
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Moteur d'Expertise Géotechnique Avancé</title>
+  <style>
+    :root {
+      --bg: #081018;
+      --panel: #101b27;
+      --panel-2: #0d1620;
+      --line: rgba(255,255,255,0.10);
+      --text: #edf4fb;
+      --muted: #94a9bb;
+      --accent: #74d2c7;
+      --danger: #ff7a8d;
+      --warning: #f3c46b;
+      --success: #7ed89c;
+      --radius: 22px;
     }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background:
+        radial-gradient(circle at top left, rgba(116, 210, 199, 0.14), transparent 24%),
+        radial-gradient(circle at top right, rgba(126, 137, 255, 0.14), transparent 22%),
+        linear-gradient(180deg, #071019 0%, #091521 100%);
+      color: var(--text);
+      font-family: Inter, system-ui, sans-serif;
+    }
+
+    .wrap {
+      width: min(1180px, calc(100% - 32px));
+      margin: 0 auto;
+      padding: 32px 0 40px;
+    }
+
+    .header {
+      margin-bottom: 20px;
+    }
+
+    .eyebrow {
+      display: inline-block;
+      padding: 6px 10px;
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      color: var(--muted);
+      font-size: 12px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+    }
+
+    h1 {
+      margin: 14px 0 10px;
+      font-size: clamp(28px, 4vw, 48px);
+      line-height: 1.02;
+    }
+
+    .subtle {
+      max-width: 72ch;
+      color: var(--muted);
+      margin: 0;
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 18px;
+      margin-top: 24px;
+    }
+
+    .card {
+      background: linear-gradient(180deg, rgba(16, 27, 39, 0.96), rgba(11, 19, 29, 0.96));
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      box-shadow: 0 20px 60px rgba(0, 0, 0, 0.28);
+    }
+
+    .card h2 {
+      margin: 0 0 12px;
+      font-size: 20px;
+    }
+
+    .card .head {
+      padding: 20px 22px 0;
+    }
+
+    .card .body {
+      padding: 20px 22px 22px;
+    }
+
+    .form-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+
+    .field {
+      display: grid;
+      gap: 6px;
+    }
+
+    .field.full {
+      grid-column: 1 / -1;
+    }
+
+    label {
+      font-size: 13px;
+      color: #c9d5e0;
+      font-weight: 600;
+    }
+
+    input, textarea {
+      width: 100%;
+      border: 1px solid rgba(255,255,255,0.10);
+      border-radius: 14px;
+      background: rgba(4, 8, 13, 0.82);
+      color: var(--text);
+      padding: 12px 13px;
+      font: inherit;
+      outline: none;
+    }
+
+    input:focus, textarea:focus {
+      border-color: rgba(116, 210, 199, 0.5);
+      box-shadow: 0 0 0 4px rgba(116, 210, 199, 0.10);
+    }
+
+    textarea {
+      min-height: 88px;
+      resize: vertical;
+    }
+
+    .actions {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-top: 14px;
+      flex-wrap: wrap;
+    }
+
+    button {
+      border: 0;
+      border-radius: 999px;
+      padding: 12px 18px;
+      font: inherit;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    .primary {
+      background: linear-gradient(135deg, var(--accent), #57bbb9);
+      color: #041016;
+    }
+
+    .primary:disabled {
+      opacity: 0.7;
+      cursor: progress;
+    }
+
+    .ghost {
+      background: transparent;
+      color: var(--muted);
+      border: 1px solid var(--line);
+    }
+
+    .result-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 12px;
+      border-radius: 999px;
+      border: 1px solid transparent;
+      font-weight: 700;
+      margin-bottom: 12px;
+    }
+
+    .result-badge[data-tone="danger"] { background: rgba(255,122,141,0.12); color: #ffd8de; border-color: rgba(255,122,141,0.22); }
+    .result-badge[data-tone="warning"] { background: rgba(243,196,107,0.12); color: #ffecc2; border-color: rgba(243,196,107,0.22); }
+    .result-badge[data-tone="success"] { background: rgba(126,216,156,0.12); color: #d9f6e2; border-color: rgba(126,216,156,0.22); }
+
+    .fs {
+      font-size: clamp(56px, 9vw, 84px);
+      font-weight: 800;
+      letter-spacing: -0.06em;
+      line-height: 1;
+      margin: 4px 0 12px;
+    }
+
+    .muted { color: var(--muted); }
+
+    .result-list {
+      display: grid;
+      gap: 10px;
+      margin-top: 18px;
+    }
+
+    .item {
+      padding: 12px 14px;
+      border-radius: 14px;
+      background: rgba(255,255,255,0.03);
+      border: 1px solid rgba(255,255,255,0.06);
+    }
+
+    .item strong {
+      display: block;
+      margin-bottom: 4px;
+    }
+
+    .item span {
+      color: var(--muted);
+      font-size: 14px;
+    }
+
+    .summary {
+      margin-top: 14px;
+      padding-top: 14px;
+      border-top: 1px solid var(--line);
+      color: var(--muted);
+      font-size: 14px;
+    }
+
+    .error {
+      margin-top: 12px;
+      padding: 12px 14px;
+      border-radius: 14px;
+      border: 1px solid rgba(255,122,141,0.22);
+      background: rgba(255,122,141,0.08);
+      color: #ffd8de;
+      display: none;
+    }
+
+    .loading {
+      display: none;
+      margin-top: 12px;
+      color: var(--muted);
+      font-size: 14px;
+    }
+
+    @media (max-width: 900px) {
+      .grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    @media (max-width: 720px) {
+      .wrap {
+        width: min(100% - 20px, 1180px);
+        padding-top: 20px;
+      }
+
+      .form-grid {
+        grid-template-columns: 1fr;
+      }
+
+      .card .head, .card .body {
+        padding-left: 16px;
+        padding-right: 16px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <header class="header">
+      <div class="eyebrow">Analyse géotechnique</div>
+      <h1>Formulaire simple, résultat clair.</h1>
+      <p class="subtle">Renseignez les paramètres du talus, cliquez sur Analyse, et l’API renvoie directement le facteur de sécurité, les contraintes et le diagnostic.</p>
+    </header>
+
+    <section class="grid">
+      <article class="card">
+        <div class="head">
+          <h2>Paramètres</h2>
+        </div>
+        <div class="body">
+          <form id="analysisForm">
+            <div class="form-grid">
+              <div class="field">
+                <label for="cohesion_c">Cohésion c' (kPa)</label>
+                <input id="cohesion_c" name="cohesion_c" type="number" min="0" step="0.1" value="18">
+              </div>
+              <div class="field">
+                <label for="friction_phi">Frottement φ' (°)</label>
+                <input id="friction_phi" name="friction_phi" type="number" min="0" max="60" step="0.1" value="28">
+              </div>
+              <div class="field">
+                <label for="poids_volumique_gamma">Poids volumique γ (kN/m³)</label>
+                <input id="poids_volumique_gamma" name="poids_volumique_gamma" type="number" min="10" max="30" step="0.1" value="19">
+              </div>
+              <div class="field">
+                <label for="hauteur_h">Hauteur h (m)</label>
+                <input id="hauteur_h" name="hauteur_h" type="number" min="0.1" step="0.1" value="12">
+              </div>
+              <div class="field">
+                <label for="inclinaison_beta">Inclinaison β (°)</label>
+                <input id="inclinaison_beta" name="inclinaison_beta" type="number" min="0" max="89.9" step="0.1" value="34">
+              </div>
+              <div class="field">
+                <label for="surcharge_q">Surcharge q (kPa)</label>
+                <input id="surcharge_q" name="surcharge_q" type="number" min="0" step="0.1" value="8">
+              </div>
+              <div class="field full">
+                <label for="localisation">Localisation</label>
+                <input id="localisation" name="localisation" type="text" value="Talus A1" placeholder="Ex. talus routier">
+              </div>
+              <div class="field">
+                <label for="nappe_phreatique_h">Nappe phréatique h (m)</label>
+                <input id="nappe_phreatique_h" name="nappe_phreatique_h" type="number" min="0" step="0.1" value="2">
+              </div>
+              <div class="field">
+                <label for="precipitations_mm">Précipitations (mm)</label>
+                <input id="precipitations_mm" name="precipitations_mm" type="number" min="0" step="0.1" value="25">
+              </div>
+            </div>
+
+            <div class="actions">
+              <button class="primary" id="submitButton" type="submit">Analyse</button>
+              <button class="ghost" type="button" id="resetButton">Réinitialiser</button>
+            </div>
+            <div class="loading" id="loadingState">Analyse en cours...</div>
+            <div class="error" id="errorBox"></div>
+          </form>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="head">
+          <h2>Résultat</h2>
+        </div>
+        <div class="body" id="resultPanel">
+          <div class="result-badge" id="verdictBadge" data-tone="warning">En attente d'analyse</div>
+          <div class="fs" id="fsValue">--</div>
+          <div class="muted" id="localisationValue">Aucune localisation chargée</div>
+          <div class="summary" id="summaryText">Le résultat s’affichera ici après l’analyse.</div>
+          <div class="result-list" id="metricsList"></div>
+        </div>
+      </article>
+    </section>
+  </main>
+
+  <script>
+    const form = document.getElementById('analysisForm');
+    const submitButton = document.getElementById('submitButton');
+    const resetButton = document.getElementById('resetButton');
+    const loadingState = document.getElementById('loadingState');
+    const errorBox = document.getElementById('errorBox');
+    const verdictBadge = document.getElementById('verdictBadge');
+    const fsValue = document.getElementById('fsValue');
+    const localisationValue = document.getElementById('localisationValue');
+    const summaryText = document.getElementById('summaryText');
+    const metricsList = document.getElementById('metricsList');
+
+    function setLoading(isLoading) {
+      submitButton.disabled = isLoading;
+      loadingState.style.display = isLoading ? 'block' : 'none';
+      errorBox.style.display = 'none';
+      if (!isLoading) {
+        submitButton.textContent = 'Analyse';
+      } else {
+        submitButton.textContent = 'Analyse...';
+      }
+    }
+
+    function toneFromVerdict(verdict) {
+      if (verdict.includes('Critique')) return 'danger';
+      if (verdict.includes('Vigilance')) return 'warning';
+      return 'success';
+    }
+
+    function renderResult(data) {
+      verdictBadge.dataset.tone = toneFromVerdict(data.verdict || '');
+      verdictBadge.textContent = data.verdict || 'Résultat';
+      fsValue.textContent = typeof data.fs === 'number' ? data.fs.toFixed(2) : '--';
+      localisationValue.textContent = data.localisation || '—';
+      summaryText.textContent = `Facteur de sécurité ${fsValue.textContent}. ${data.climatique?.impact_humidite || ''}`;
+
+      const items = [];
+      if (data.metriques) {
+        items.push(['Cohésion', data.metriques.cohesion_effective]);
+        items.push(['Frottement', data.metriques.friction_effective]);
+        items.push(['Pression interstitielle', data.metriques.pression_interstitielle]);
+        items.push(['Probabilité de rupture', data.metriques.probabilite_rupture]);
+      }
+
+      metricsList.innerHTML = items.map(([label, value]) => `
+        <div class="item">
+          <strong>${label}</strong>
+          <span>${value}</span>
+        </div>
+      `).join('');
+    }
+
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      setLoading(true);
+
+      try {
+        const formData = new FormData(form);
+        const payload = Object.fromEntries(Array.from(formData.entries()).map(([key, value]) => [key, key === 'localisation' ? value.trim() : Number(value || 0)]));
+
+        const response = await fetch('/analyser', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}`);
+        }
+
+        renderResult(await response.json());
+      } catch (error) {
+        errorBox.textContent = `Impossible de lancer l'analyse: ${error.message}`;
+        errorBox.style.display = 'block';
+        verdictBadge.dataset.tone = 'danger';
+        verdictBadge.textContent = 'Erreur';
+        fsValue.textContent = '--';
+        metricsList.innerHTML = '';
+      } finally {
+        setLoading(false);
+      }
+    });
+
+    resetButton.addEventListener('click', () => {
+      form.reset();
+      document.getElementById('cohesion_c').value = 18;
+      document.getElementById('friction_phi').value = 28;
+      document.getElementById('poids_volumique_gamma').value = 19;
+      document.getElementById('hauteur_h').value = 12;
+      document.getElementById('inclinaison_beta').value = 34;
+      document.getElementById('surcharge_q').value = 8;
+      document.getElementById('localisation').value = 'Talus A1';
+      document.getElementById('nappe_phreatique_h').value = 2;
+      document.getElementById('precipitations_mm').value = 25;
+      verdictBadge.dataset.tone = 'warning';
+      verdictBadge.textContent = 'En attente d\'analyse';
+      fsValue.textContent = '--';
+      localisationValue.textContent = 'Aucune localisation chargée';
+      summaryText.textContent = 'Le résultat s’affichera ici après l’analyse.';
+      metricsList.innerHTML = '';
+      errorBox.style.display = 'none';
+    });
+  </script>
+</body>
+</html>
